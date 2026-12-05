@@ -1,13 +1,17 @@
 extends Node3D
 class_name ChunkStreamer
 
-const LOAD_RADIUS := 760.0
-const UNLOAD_RADIUS := 920.0
 const MANIFEST_PATH := "res://assets/chunks/manifest.json"
+
+var load_radius := 760.0
+var unload_radius := 960.0
+var detail_range := 185.0
+var prop_range := 240.0
 
 var _mat_lib: MaterialLibrary
 var _manifest: Array = []
-var _loaded: Dictionary = {}  # id -> Node3D
+var _loaded: Dictionary = {}      # cid -> Node3D
+var _pending: Dictionary = {}     # cid -> entry (threaded async queue)
 var _palm_mesh: ArrayMesh
 var _lamp_mesh: ArrayMesh
 var _timer := 0.0
@@ -17,6 +21,29 @@ func setup(mat_lib: MaterialLibrary) -> void:
 	_mat_lib = mat_lib
 	_build_prop_meshes()
 	_load_manifest()
+
+
+func set_graphics_preset(preset_idx: int) -> void:
+	# 0 = ULTRA, 1 = BALANCED, 2 = 60FPS SMOOTH
+	if preset_idx == 0:
+		load_radius = 860.0
+		unload_radius = 1080.0
+		detail_range = 210.0
+		prop_range = 270.0
+	elif preset_idx == 1:
+		load_radius = 680.0
+		unload_radius = 880.0
+		detail_range = 155.0
+		prop_range = 200.0
+	else:
+		load_radius = 520.0
+		unload_radius = 680.0
+		detail_range = 105.0
+		prop_range = 140.0
+
+	for cid in _loaded.keys():
+		var chunk_root: Node3D = _loaded[cid]
+		_apply_hlod_ranges(chunk_root)
 
 
 func _load_manifest() -> void:
@@ -33,45 +60,63 @@ func force_load_around(pos: Vector3) -> void:
 	var p2 := Vector2(pos.x, pos.z)
 	for entry in _manifest:
 		var c2 := Vector2(float(entry["gx_center"]), float(entry["gz_center"]))
-		if c2.distance_to(p2) <= LOAD_RADIUS:
-			_load_chunk(entry)
+		if c2.distance_to(p2) <= load_radius:
+			var cid: String = entry["id"]
+			if _loaded.has(cid):
+				continue
+			var packed := load(entry["path"]) as PackedScene
+			if packed != null:
+				_instantiate_chunk(entry, packed)
 
 
 func update_around(pos: Vector3, delta: float) -> void:
-	_timer += delta
-	if _timer < 0.25:
-		return
-	_timer = 0.0
 	var p2 := Vector2(pos.x, pos.z)
 
-	# Unload distant chunks
+	# 1. Poll finished background threaded loads first (max 1 per frame for zero main-thread hitching!)
+	for cid in _pending.keys():
+		var entry: Dictionary = _pending[cid]
+		var path: String = entry["path"]
+		var status := ResourceLoader.load_threaded_get_status(path)
+		if status == ResourceLoader.THREAD_LOAD_LOADED:
+			var res := ResourceLoader.load_threaded_get(path)
+			_pending.erase(cid)
+			if res is PackedScene:
+				_instantiate_chunk(entry, res as PackedScene)
+			break
+		elif status == ResourceLoader.THREAD_LOAD_FAILED or status == ResourceLoader.THREAD_LOAD_INVALID_RESOURCE:
+			_pending.erase(cid)
+
+	_timer += delta
+	if _timer < 0.20:
+		return
+	_timer = 0.0
+
+	# 2. Unload distant chunks
 	for cid in _loaded.keys():
 		var node: Node3D = _loaded[cid]
 		var c2: Vector2 = node.get_meta("chunk_center")
-		if c2.distance_to(p2) > UNLOAD_RADIUS:
+		if c2.distance_to(p2) > unload_radius:
 			node.queue_free()
 			_loaded.erase(cid)
 
-	# Load up to 2 chunks per tick to keep frame times smooth
-	var spawned := 0
+	# 3. Kick off non-blocking background resource loads for missing nearby chunks
+	var reqs := 0
 	for entry in _manifest:
 		var cid: String = entry["id"]
-		if _loaded.has(cid):
+		if _loaded.has(cid) or _pending.has(cid):
 			continue
 		var c2 := Vector2(float(entry["gx_center"]), float(entry["gz_center"]))
-		if c2.distance_to(p2) <= LOAD_RADIUS:
-			_load_chunk(entry)
-			spawned += 1
-			if spawned >= 2:
+		if c2.distance_to(p2) <= load_radius:
+			ResourceLoader.load_threaded_request(entry["path"])
+			_pending[cid] = entry
+			reqs += 1
+			if reqs >= 3:
 				break
 
 
-func _load_chunk(entry: Dictionary) -> void:
+func _instantiate_chunk(entry: Dictionary, packed: PackedScene) -> void:
 	var cid: String = entry["id"]
 	if _loaded.has(cid):
-		return
-	var packed := load(entry["path"]) as PackedScene
-	if packed == null:
 		return
 	var chunk_root := Node3D.new()
 	chunk_root.name = cid
@@ -83,9 +128,23 @@ func _load_chunk(entry: Dictionary) -> void:
 
 	_add_multimesh_props(chunk_root, entry.get("palms", []), _palm_mesh, "Palms")
 	_add_multimesh_props(chunk_root, entry.get("lamps", []), _lamp_mesh, "Lamps")
+	_apply_hlod_ranges(chunk_root)
 
 	add_child(chunk_root)
 	_loaded[cid] = chunk_root
+
+
+func _apply_hlod_ranges(node: Node) -> void:
+	if node is GeometryInstance3D:
+		var gi := node as GeometryInstance3D
+		if "DetailsLOD0" in gi.name:
+			gi.visibility_range_end = detail_range
+			gi.visibility_range_end_margin = 16.0
+		elif gi is MultiMeshInstance3D:
+			gi.visibility_range_end = prop_range
+			gi.visibility_range_end_margin = 20.0
+	for c in node.get_children():
+		_apply_hlod_ranges(c)
 
 
 func _add_multimesh_props(parent: Node3D, items: Array, mesh: Mesh, label: String) -> void:
@@ -107,7 +166,6 @@ func _add_multimesh_props(parent: Node3D, items: Array, mesh: Mesh, label: Strin
 
 
 func _build_prop_meshes() -> void:
-	# 1. Tropical Lagos Coconut Palm (bark trunk + green frond crown)
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
 	var bark_mat := StandardMaterial3D.new()
@@ -142,7 +200,7 @@ func _build_prop_meshes() -> void:
 	var leaf_st := SurfaceTool.new()
 	leaf_st.begin(Mesh.PRIMITIVE_TRIANGLES)
 	var leaf_mat := StandardMaterial3D.new()
-	leaf_mat.albedo_color = Color(0.14, 0.44, 0.17)
+	leaf_mat.albedo_color = Color(0.13, 0.44, 0.16)
 	leaf_mat.roughness = 0.68
 	leaf_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 	leaf_st.set_material(leaf_mat)
@@ -160,7 +218,7 @@ func _build_prop_meshes() -> void:
 	leaf_st.generate_normals()
 	_palm_mesh = leaf_st.commit(_palm_mesh)
 
-	# 2. Modern Lagos Streetlamp (steel pole + warm amber LED head)
+	# Neighborhood Galvanized Streetlamp
 	var pole_st := SurfaceTool.new()
 	pole_st.begin(Mesh.PRIMITIVE_TRIANGLES)
 	var steel_mat := StandardMaterial3D.new()
@@ -182,7 +240,6 @@ func _build_prop_meshes() -> void:
 		var t0 := Vector3(cos(a0) * pr1, ph, sin(a0) * pr1)
 		pole_st.add_triangle_fan([b0, b1, t1])
 		pole_st.add_triangle_fan([b0, t1, t0])
-	# Arm extending toward road (+Z local)
 	pole_st.add_triangle_fan([Vector3(-0.07, ph, 0.0), Vector3(0.07, ph, 0.0), Vector3(0.06, ph + 0.35, 1.5)])
 	pole_st.add_triangle_fan([Vector3(-0.07, ph, 0.0), Vector3(0.06, ph + 0.35, 1.5), Vector3(-0.06, ph + 0.35, 1.5)])
 	pole_st.generate_normals()
